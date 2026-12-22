@@ -68,13 +68,13 @@ jobs:
           WORKDIR /home/aosp/android
           EOF
           
-          docker build -t aosp-holo-builder /mnt/docker-ctx
+          docker build -t aosp-holo-builder1 /mnt/docker-ctx
 
       - name: Compile IRJ91D inside Ubuntu 14.04 container
         run: |
           docker run --rm \
             -v "/mnt/aosp/src:/home/aosp/android" \
-            aosp-holo-builder \
+            aosp-holo-builder1 \
             bash -c "
               sed -i '/LOCAL_SDK_VERSION/d' frameworks/ex/carousel/Android.mk && \
               git -C frameworks/base fetch aosp refs/tags/android-4.0.1_r1 --depth=1 && \
