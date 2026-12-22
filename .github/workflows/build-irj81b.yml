@@ -1,0 +1,117 @@
+name: Build ICS IRJ81B
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free up maximum disk space on root & /mnt
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/share/powershell
+          sudo swapoff -a && sudo rm -f /mnt/swapfile /swapfile
+          sudo mkdir -p /mnt/aosp
+          sudo chown -R $USER:$USER /mnt/aosp
+          df -h
+
+      - name: Checkout manifest repository
+        uses: actions/checkout@v4
+
+      - name: Install repo tool & sync AOSP tree on /mnt
+        run: |
+          sudo apt-get update && sudo apt-get install -y repo
+          
+          git config --global user.name "Builder"
+          git config --global user.email "builder@example.com"
+
+          MANIFEST_FILE=$(find . -maxdepth 3 -name "IRJ81B.xml" -not -path "./.git/*" -not -path "./.github/*" | head -n 1)
+          if [ -z "$MANIFEST_FILE" ]; then
+            echo "Error: IRJ81B.xml not found in repository!"
+            find . -maxdepth 3
+            exit 1
+          fi
+          mkdir -p /mnt/aosp/local-manifest
+          cp "$MANIFEST_FILE" /mnt/aosp/local-manifest/default.xml
+          git -C /mnt/aosp/local-manifest init -b main
+          git -C /mnt/aosp/local-manifest add default.xml
+          git -C /mnt/aosp/local-manifest commit -m "IRJ81B manifest"
+
+          mkdir -p /mnt/aosp/src && cd /mnt/aosp/src
+          repo init -u "file:///mnt/aosp/local-manifest" -b main --depth=1
+          repo sync -c --no-tags --no-clone-bundle --optimized-fetch -j4
+          
+      - name: Build Ubuntu 14.04 legacy builder image
+        run: |
+          sudo mkdir -p /mnt/docker-ctx
+          sudo chown -R $USER:$USER /mnt/docker-ctx
+          
+          cat << 'EOF' > /mnt/docker-ctx/Dockerfile
+          FROM ubuntu:14.04
+          ENV DEBIAN_FRONTEND=noninteractive
+          RUN dpkg --add-architecture i386 && \
+              apt-get update && apt-get install -y \
+              openjdk-6-jdk git-core gnupg flex bison gperf build-essential \
+              zip curl zlib1g-dev gcc-multilib g++-multilib \
+              gcc-4.6 g++-4.6 gcc-4.6-multilib g++-4.6-multilib \
+              libc6-dev-i386 lib32ncurses5-dev x11proto-core-dev \
+              libx11-dev libx11-dev:i386 lib32z1-dev ccache \
+              libgl1-mesa-dev libgl1-mesa-glx:i386 \
+              libxml2-utils xsltproc unzip python bc libswitch-perl && \
+              ln -sf /usr/bin/gcc-4.6 /usr/bin/gcc && \
+              ln -sf /usr/bin/g++-4.6 /usr/bin/g++ && \
+              ln -sf /usr/include/x86_64-linux-gnu/zconf.h /usr/include/zconf.h && \
+              ln -sf /usr/lib/i386-linux-gnu/mesa/libGL.so.1 /usr/lib/i386-linux-gnu/libGL.so && \
+              rm -rf /var/lib/apt/lists/*
+          ENV JAVA_HOME=/usr/lib/jvm/java-6-openjdk-amd64
+          ENV PATH=$JAVA_HOME/bin:$PATH
+          WORKDIR /home/aosp/android
+          EOF
+          
+          docker build -t aosp-holo-builder /mnt/docker-ctx
+
+      - name: Compile IRJ81B inside Ubuntu 14.04 container
+        run: |
+          docker run --rm \
+            -v "/mnt/aosp/src:/home/aosp/android" \
+            aosp-holo-builder \
+            bash -c "
+              git -C external/qemu checkout -- . && \
+              sed -i 's/-D_FORTIFY_SOURCE=0/-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0/g' build/core/combo/HOST_linux-x86.mk && \
+              echo 'HOST_GLOBAL_LDLIBS += -Wl,--no-as-needed -ldl' >> build/core/combo/HOST_linux-x86.mk && \
+              git -C dalvik checkout -- vm/native/dalvik_system_Zygote.cpp && \
+              sed -i '1i #include <sys/resource.h>' dalvik/vm/native/dalvik_system_Zygote.cpp && \
+              sed -i 's/-Werror//g' frameworks/compile/slang/Android.mk && \
+              [ -f frameworks/compile/libbcc/Android.mk ] && sed -i 's/-Werror//g' frameworks/compile/libbcc/Android.mk || true && \
+              source build/envsetup.sh && \
+              lunch full-eng && \
+              set -o pipefail && \
+              make -j\$(nproc) WITHOUT_CHECK_API=true ramdisk userdataimage systemimage 2>&1 | tee build.log || {
+                echo '=== ACTUAL BUILD ERRORS ==='
+                grep -n -C 15 -E '(\*\*\* \[|error:|undefined reference|cannot find)' build.log | tail -n 120
+                exit 1
+              }
+            "
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: irj81b-build-log
+          path: /mnt/aosp/src/build.log
+          retention-days: 3
+            
+      - name: Fix permissions on compiled images
+        if: always()
+        run: |
+          sudo chown -R $USER:$USER /mnt/aosp/src/out/target/product/generic/
+          sudo chmod 644 /mnt/aosp/src/out/target/product/generic/*.img
+
+      - name: Upload compiled system images
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: irj81b-images
+          path: /mnt/aosp/src/out/target/product/generic/*.img
+          if-no-files-found: warn
+          retention-days: 7
